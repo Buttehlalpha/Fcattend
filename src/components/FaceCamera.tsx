@@ -27,31 +27,11 @@ export function FaceCamera({
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      // Try the front camera first; if the browser can't match that
-      // constraint (common on laptop webcams that don't report a clear
-      // "front-facing" label), fall back to any available camera instead
-      // of failing outright.
-      async function openCamera() {
-        try {
-          return await navigator.mediaDevices.getUserMedia({
-            video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 640 } },
-            audio: false,
-          });
-        } catch (err: any) {
-          const name = err?.name ?? "";
-          if (name === "NotFoundError" || name === "OverconstrainedError" || name === "ConstraintNotSatisfiedError") {
-            // Retry with no facingMode constraint at all
-            return await navigator.mediaDevices.getUserMedia({
-              video: { width: { ideal: 640 }, height: { ideal: 640 } },
-              audio: false,
-            });
-          }
-          throw err;
-        }
-      }
-
       try {
-        const stream = await openCamera();
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 640 } },
+          audio: false,
+        });
         if (cancelled) {
           stream.getTracks().forEach((t) => t.stop());
           return;
@@ -62,19 +42,8 @@ export function FaceCamera({
           await videoRef.current.play().catch(() => {});
         }
         setReady(true);
-      } catch (err: any) {
-        const name = err?.name ?? "";
-        if (name === "NotAllowedError" || name === "PermissionDeniedError") {
-          setError("Camera permission was denied. Enable Camera access for this app in your phone's Settings, then try again.");
-        } else if (name === "NotFoundError" || name === "DevicesNotFoundError") {
-          setError("No camera was found on this device.");
-        } else if (name === "NotReadableError" || name === "TrackStartError") {
-          setError("The camera is already in use by another app. Close other camera apps and try again.");
-        } else if (name === "OverconstrainedError" || name === "ConstraintNotSatisfiedError") {
-          setError("This device's camera doesn't support the requested settings.");
-        } else {
-          setError(`Couldn't start the camera${name ? ` (${name})` : ""}. Please try again.`);
-        }
+      } catch {
+        setError("Camera access denied. Allow camera permission to continue.");
       }
     })();
     return () => {

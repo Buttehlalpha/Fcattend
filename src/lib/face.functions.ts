@@ -1,106 +1,132 @@
-import { supabase } from "@/integrations/supabase/client";
+import { createServerFn } from "@tanstack/react-start";
+import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 
 type FaceCheck = { match: boolean; score: number; reason: string };
 
-/**
- * Calls the compare-faces Supabase Edge Function, which holds the AI API
- * key server-side (it can never live in this client bundle).
- */
 async function compareFaces(enrolled: string, selfie: string): Promise<FaceCheck> {
-  const { data, error } = await supabase.functions.invoke("compare-faces", {
-    body: { enrolled, selfie },
-  });
-  if (error) {
-    throw new Error(
-      (error as any)?.context?.error ?? error.message ?? "Face verification failed. Please try again.",
-    );
-  }
-  if (data?.error) throw new Error(data.error);
-  return data as FaceCheck;
-}
+  const key = process.env["LOVABLE_API_KEY"];
+  if (!key) throw new Error("Face verification is unavailable right now.");
 
-async function currentUserId(): Promise<string> {
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) throw new Error("Not signed in.");
-  return user.id;
+  const r = await fetch("https://ai.gateway.lovable.dev/v1/chat/completions", {
+    method: "POST",
+    headers: { "content-type": "application/json", "Lovable-API-Key": key },
+    body: JSON.stringify({
+      model: "google/gemini-3.5-flash",
+      messages: [
+        {
+          role: "system",
+          content:
+            "You are a face verification engine for a university attendance system. You receive two photos: IMAGE 1 is the student's enrolled reference face, IMAGE 2 is a live selfie taken at the lecture hall. Decide if they are the same person. Reply ONLY with compact JSON: {\"match\": boolean, \"score\": 0-100, \"reason\": \"short\"}. score = confidence that it is the same person. If IMAGE 2 contains no clearly visible human face, or shows a photo of a screen/printed photo, set match=false and explain briefly.",
+        },
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "IMAGE 1 — enrolled reference face:" },
+            { type: "image_url", image_url: { url: enrolled } },
+            { type: "text", text: "IMAGE 2 — live selfie now:" },
+            { type: "image_url", image_url: { url: selfie } },
+            { type: "text", text: "Return the JSON verdict." },
+          ],
+        },
+      ],
+    }),
+  });
+
+  if (r.status === 429) throw new Error("Face check is busy. Please try again in a moment.");
+  if (r.status === 402) throw new Error("Face verification quota exhausted. Contact the administrator.");
+  if (!r.ok) throw new Error("Face verification failed. Please try again.");
+
+  const j = (await r.json()) as any;
+  const raw: string = j?.choices?.[0]?.message?.content ?? "";
+  const m = raw.match(/\{[\s\S]*\}/);
+  if (!m) throw new Error("Face verification was inconclusive. Try again in better lighting.");
+  const parsed = JSON.parse(m[0]) as Partial<FaceCheck>;
+  const score = Math.max(0, Math.min(100, Math.round(Number(parsed.score ?? 0))));
+  return { match: Boolean(parsed.match) && score >= 70, score, reason: String(parsed.reason ?? "") };
 }
 
 /** Whether the signed-in user has enrolled a face photo. */
-export async function getFaceStatus() {
-  const userId = await currentUserId();
-  const { data } = await supabase
-    .from("face_enrollments")
-    .select("user_id, updated_at")
-    .eq("user_id", userId)
-    .maybeSingle();
-  return { enrolled: !!data, updatedAt: data?.updated_at ?? null };
-}
+export const getFaceStatus = createServerFn({ method: "GET" })
+  .middleware([requireSupabaseAuth])
+  .handler(async ({ context }) => {
+    const { data } = await context.supabase
+      .from("face_enrollments")
+      .select("user_id, updated_at")
+      .eq("user_id", context.userId)
+      .maybeSingle();
+    return { enrolled: !!data, updatedAt: data?.updated_at ?? null };
+  });
 
 /** Store / replace the signed-in user's reference face photo (validated by AI first). */
-export async function enrollFace(input: { image: string }) {
-  if (!input?.image?.startsWith("data:image/")) throw new Error("Invalid photo.");
-  if (input.image.length > 3_000_000) throw new Error("Photo too large.");
-  const userId = await currentUserId();
-
-  // Sanity check: the photo must contain exactly one clear face (self-comparison)
-  const check = await compareFaces(input.image, input.image);
-  if (!check.match) {
-    throw new Error("No clear face detected. Face the camera in good lighting and retake.");
-  }
-  const { error } = await supabase
-    .from("face_enrollments")
-    .upsert({ user_id: userId, image_base64: input.image }, { onConflict: "user_id" });
-  if (error) throw new Error(error.message);
-  return { ok: true };
-}
+export const enrollFace = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((input: { image: string }) => {
+    if (!input?.image?.startsWith("data:image/")) throw new Error("Invalid photo.");
+    if (input.image.length > 3_000_000) throw new Error("Photo too large.");
+    return input;
+  })
+  .handler(async ({ data, context }) => {
+    // Sanity check: the photo must contain exactly one clear face (self-comparison)
+    const check = await compareFaces(data.image, data.image);
+    if (!check.match) {
+      throw new Error("No clear face detected. Face the camera in good lighting and retake.");
+    }
+    const { error } = await context.supabase
+      .from("face_enrollments")
+      .upsert({ user_id: context.userId, image_base64: data.image }, { onConflict: "user_id" });
+    if (error) throw new Error(error.message);
+    return { ok: true };
+  });
 
 /**
  * Verify the live selfie against the enrolled face, then record attendance.
- * mark_attendance_for is a SECURITY DEFINER Postgres function, so it's safe
- * to call from the regular (non-admin) client — it enforces its own checks
- * server-side regardless of who calls it.
+ * Attendance is only written after the server-side face check passes.
  */
-export async function markAttendanceWithFace(input: {
-  token: string;
-  selfie: string;
-  deviceHash: string;
-  lat: number | null;
-  lon: number | null;
-}) {
-  if (!input?.token?.trim()) throw new Error("Missing code.");
-  if (!input?.selfie?.startsWith("data:image/")) throw new Error("Missing selfie.");
-  const userId = await currentUserId();
+export const markAttendanceWithFace = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator(
+    (input: {
+      token: string;
+      selfie: string;
+      deviceHash: string;
+      lat: number | null;
+      lon: number | null;
+    }) => {
+      if (!input?.token?.trim()) throw new Error("Missing code.");
+      if (!input?.selfie?.startsWith("data:image/")) throw new Error("Missing selfie.");
+      return input;
+    },
+  )
+  .handler(async ({ data, context }) => {
+    const { data: face } = await context.supabase
+      .from("face_enrollments")
+      .select("image_base64")
+      .eq("user_id", context.userId)
+      .maybeSingle();
 
-  const { data: face } = await supabase
-    .from("face_enrollments")
-    .select("image_base64")
-    .eq("user_id", userId)
-    .maybeSingle();
+    if (!face?.image_base64) {
+      throw new Error("Enrol your face first, then sign in to the lecture.");
+    }
 
-  if (!face?.image_base64) {
-    throw new Error("Enrol your face first, then sign in to the lecture.");
-  }
+    const check = await compareFaces(face.image_base64, data.selfie);
+    if (!check.match) {
+      throw new Error(
+        `Face did not match your enrolled photo (${check.score}% confidence). ${check.reason}`.trim(),
+      );
+    }
 
-  const check = await compareFaces(face.image_base64, input.selfie);
-  if (!check.match) {
-    throw new Error(
-      `Face did not match your enrolled photo (${check.score}% confidence). ${check.reason}`.trim(),
-    );
-  }
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const { data: result, error } = await supabaseAdmin.rpc("mark_attendance_for", {
+      _uid: context.userId,
+      _token: data.token.trim(),
+      _lat: data.lat as number,
+      _lon: data.lon as number,
+      _device_hash: data.deviceHash,
+      _face_verified: true,
+      _face_score: check.score,
+    });
+    if (error) throw new Error(error.message);
 
-  const { data: result, error } = await supabase.rpc("mark_attendance_for", {
-    _uid: userId,
-    _token: input.token.trim(),
-    _lat: input.lat as number,
-    _lon: input.lon as number,
-    _device_hash: input.deviceHash,
-    _face_verified: true,
-    _face_score: check.score,
+    const course = (result ?? {}) as { code?: string; title?: string };
+    return { ...course, faceScore: check.score };
   });
-  if (error) throw new Error(error.message);
-
-  const course = (result ?? {}) as { code?: string; title?: string };
-  return { ...course, faceScore: check.score };
-}
